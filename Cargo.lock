@@ -1572,6 +1572,8 @@ dependencies = [
 [[package]]
 name = "qiskit-pyo3-ffi"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e444637c1744413cfd810461f7739228a5203b32d1d278b7fe306c35560f2da"
 dependencies = [
  "num-complex",
  "pyo3",
