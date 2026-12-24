@@ -275,10 +275,15 @@ pub fn compile_rotation(
 
     // Prepare pivot qubits
 
+    let last_prep = if matches!(meas_impls.get(n - 1), Some(Some(_))) {
+        Measure(y1)
+    } else {
+        Measure(x1)
+    };
     ops.extend(
         (0..(n - 1))
             .map(|block_i| vec![(block_i, Measure(x1))])
-            .chain(std::iter::once(vec![(n - 1, Measure(y1))]))
+            .chain(std::iter::once(vec![(n - 1, last_prep)]))
             .map(|op| block_basis.change_basis(op)),
     );
 
@@ -782,6 +787,236 @@ mod tests {
             }
 
             Ok(())
+        }
+
+        fn native_meas(skip: usize) -> NativeMeasurementImpl {
+            let mut found = 0;
+            for i in 1..4_usize.pow(11) {
+                let (mut bits, mut ps) = (i, [I; 12]);
+                for p in &mut ps[1..] {
+                    *p = (bits & 3).try_into().unwrap();
+                    bits >>= 2;
+                }
+                let m = GROSS_TABLE.min_data(PauliString::from(&ps));
+                if m.rotations().is_empty() && {
+                    let hit = found == skip;
+                    found += 1;
+                    hit
+                } {
+                    return *m.base_measurement();
+                }
+            }
+            panic!("missing native measurement");
+        }
+
+        fn apply_pauli(sv: &[(f64, f64)], ops: &[(usize, Pauli)]) -> Vec<(f64, f64)> {
+            let mut out = sv.to_vec();
+            for &(q, p) in ops {
+                let bit = 1usize << q;
+                let mut next = vec![(0.0, 0.0); out.len()];
+                for (i, &(re, im)) in out.iter().enumerate() {
+                    let (j, one) = (i ^ bit, i & bit != 0);
+                    let (dst, v) = match (p, one) {
+                        (I, _) => (i, (re, im)),
+                        (Z, false) => (i, (re, im)),
+                        (Z, true) => (i, (-re, -im)),
+                        (X, _) => (j, (re, im)),
+                        (Y, false) => (j, (-im, re)),
+                        (Y, true) => (j, (im, -re)),
+                    };
+                    next[dst] = (next[dst].0 + v.0, next[dst].1 + v.1);
+                }
+                out = next;
+            }
+            out
+        }
+
+        fn basis_orientation(b: BasisChanger) -> f64 {
+            match (b.change_pauli(X), b.change_pauli(Y), b.change_pauli(Z)) {
+                (X, Y, Z) | (Y, Z, X) | (Z, X, Y) => 1.0,
+                _ => -1.0,
+            }
+        }
+
+        fn cmul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+            (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+        }
+
+        fn replay_two_block(nontrivial_last: bool, angle: AnglePrecision) {
+            let (m0, m1) = (native_meas(0), native_meas(1));
+            let (ps0, ps1): ([Pauli; 12], [Pauli; 12]) =
+                (m0.measures().into(), m1.measures().into());
+            let s0 = basis_orientation(select_basis_change(Y, ps0[0]));
+            let s1 = basis_orientation(select_basis_change(X, ps1[0]));
+            let mut basis = ps0[1..].to_vec();
+            basis.extend_from_slice(if nontrivial_last { &ps1[1..] } else { &[I; 11] });
+            let ops = compile_rotation(
+                &PathArchitecture { data_blocks: 2 },
+                &GROSS_TABLE,
+                basis,
+                angle,
+                ACCURACY,
+            );
+            let (theta, p0_q, p1_q) = (angle.to_num::<f64>(), 1usize, 2usize);
+            let data_q: &[usize] = if nontrivial_last { &[0, 3] } else { &[0] };
+            let (nq, nd) = (2 + data_q.len(), data_q.len());
+            let nat0: Vec<_> = m0
+                .implementation()
+                .into_iter()
+                .map(|o| vec![(0, o)])
+                .collect();
+            let nat1: Vec<_> = m1
+                .implementation()
+                .into_iter()
+                .map(|o| vec![(1, o)])
+                .collect();
+
+            // Lower ops to (tag, pauli_list) projections and T rotations.
+            // Tags: 0=p0, 1=p1, 2=n0, 3=n1, 4=j, 5=u0, 6=u1, 7=T.
+            let mut steps = Vec::new();
+            let (mut i, mut saw_t, mut s0_seen, mut s1_seen) = (0, false, false, false);
+            while i < ops.len() {
+                if !s0_seen && ops[i..].starts_with(&nat0) {
+                    steps.push((2u8, vec![(p0_q, ps0[0]), (0, Z)], 0.0));
+                    (s0_seen, i) = (true, i + nat0.len());
+                } else if nontrivial_last && !s1_seen && ops[i..].starts_with(&nat1) {
+                    steps.push((3u8, vec![(p1_q, ps1[0]), (3, Z)], 0.0));
+                    (s1_seen, i) = (true, i + nat1.len());
+                } else {
+                    match ops[i].as_slice() {
+                        [(b, Measure(tb))] => {
+                            let tag = match (*b, saw_t) {
+                                (0, false) => 0,
+                                (1, false) => 1,
+                                (0, true) => 5,
+                                _ => 6,
+                            };
+                            steps.push((
+                                tag,
+                                vec![(if *b == 0 { p0_q } else { p1_q }, tb.get_basis_1())],
+                                0.0,
+                            ));
+                        }
+                        [(0, JointMeasure(t0)), (1, JointMeasure(t1))] => {
+                            steps.push((
+                                4,
+                                vec![(p0_q, t0.get_basis_1()), (p1_q, t1.get_basis_1())],
+                                0.0,
+                            ));
+                        }
+                        [(1, TGate(td))] => {
+                            saw_t = true;
+                            let ang = if td.adjoint {
+                                -std::f64::consts::FRAC_PI_4
+                            } else {
+                                std::f64::consts::FRAC_PI_4
+                            };
+                            steps.push((7, vec![(p1_q, td.get_basis())], ang));
+                        }
+                        other => panic!("unexpected op: {other:?}"),
+                    }
+                    i += 1;
+                }
+            }
+            assert!(s0_seen && (!nontrivial_last || s1_seen) && saw_t);
+
+            let mut init = vec![(0.0, 0.0); 1usize << nq];
+            let norm = 1.0 / ((1usize << nd) as f64).sqrt();
+            for (k, a) in init.iter_mut().enumerate() {
+                if k & ((1 << p0_q) | (1 << p1_q)) == 0 {
+                    *a = (norm, 0.0);
+                }
+            }
+            let mut branches = vec![(init, [1.0_f64; 7])];
+            for (tag, ps, ang) in &steps {
+                let mut next = Vec::new();
+                for (sv, rec) in branches {
+                    let psv = apply_pauli(&sv, ps);
+                    if *tag == 7 {
+                        let (c, s) = ((0.5 * ang).cos(), (0.5 * ang).sin());
+                        let out = sv
+                            .iter()
+                            .zip(&psv)
+                            .map(|(&a, &b)| (c * a.0 - s * b.1, c * a.1 + s * b.0))
+                            .collect();
+                        next.push((out, rec));
+                    } else {
+                        for sg in [1.0, -1.0] {
+                            let out: Vec<_> = sv
+                                .iter()
+                                .zip(&psv)
+                                .map(|(&a, &b)| (0.5 * (a.0 + sg * b.0), 0.5 * (a.1 + sg * b.1)))
+                                .collect();
+                            if out.iter().map(|&(r, m)| r * r + m * m).sum::<f64>() > 1e-18 {
+                                let mut r2 = rec;
+                                r2[*tag as usize] = sg;
+                                next.push((out, r2));
+                            }
+                        }
+                    }
+                }
+                branches = next;
+            }
+            let total: f64 = branches
+                .iter()
+                .flat_map(|b| &b.0)
+                .map(|&(r, m)| r * r + m * m)
+                .sum();
+            assert!((total - 1.0).abs() < 1e-12, "incomplete Kraus map: {total}");
+
+            let pmask = (1usize << p0_q) | (1usize << p1_q);
+            for (sv, r) in &branches {
+                let (pv, _) = (0..4)
+                    .map(|p| ((p & 1) << p0_q) | ((p >> 1) << p1_q))
+                    .map(|m| {
+                        (
+                            m,
+                            (0..sv.len())
+                                .filter(|&k| k & pmask == m)
+                                .map(|k| sv[k].0 * sv[k].0 + sv[k].1 * sv[k].1)
+                                .sum::<f64>(),
+                        )
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap();
+                let amps: Vec<_> = (0..(1usize << nd))
+                    .map(|d| {
+                        let idx = data_q
+                            .iter()
+                            .enumerate()
+                            .fold(pv, |acc, (k, &q)| acc | (((d >> k) & 1) << q));
+                        sv[idx]
+                    })
+                    .collect();
+                // Exact outcome-determined ratios matching R_{P_b}(+-pi/2) * exp(i * sign * theta/2 * P).
+                let c0 = (0.0, s0 * r[0] * r[2] * r[4] * r[6]);
+                let c1 = (0.0, -s1 * r[1] * r[3] * r[6]);
+                let rot_sign = r[2] * r[5] * if nontrivial_last { r[3] } else { r[1] };
+                let ph = ((-rot_sign * theta).cos(), (-rot_sign * theta).sin());
+                let ref_norm = (amps[0].0 * amps[0].0 + amps[0].1 * amps[0].1).sqrt();
+                assert!(ref_norm > 1e-9, "zero reference amplitude");
+                for (d, &(ar, ai)) in amps.iter().enumerate() {
+                    let ratio = match d {
+                        0 => (1.0, 0.0),
+                        1 => cmul(c0, ph),
+                        2 => cmul(c1, ph),
+                        _ => cmul(c0, c1),
+                    };
+                    let (br, bi) = cmul(amps[0], ratio);
+                    let err = ((ar - br).powi(2) + (ai - bi).powi(2)).sqrt() / ref_norm;
+                    assert!(
+                        err < 1e-12,
+                        "nontrivial_last={nontrivial_last} angle={theta}: err={err:.3e} d={d} rec={r:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn compile_rotation_trivial_magic_block() {
+            replay_two_block(false, small_angle::T_ANGLE);
+            replay_two_block(false, -small_angle::T_ANGLE);
+            replay_two_block(true, small_angle::T_ANGLE);
         }
     }
 }
